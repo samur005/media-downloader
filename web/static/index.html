@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<title>Загрузчик — видео и аудио с любого сайта</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%236d5efc'/%3E%3Cpath d='M16 7v13m0 0-5-5m5 5 5-5M9 24h14' stroke='white' stroke-width='2.6' fill='none' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
+<script>
+  (function(){var t=localStorage.getItem('theme');
+  if(!t){t=matchMedia('(prefers-color-scheme: light)').matches?'light':'dark'}
+  document.documentElement.dataset.theme=t;})();
+</script>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body>
+<div class="bg-glow" aria-hidden="true"></div>
+
+<header class="topbar">
+  <div class="wrap topbar-in">
+    <a class="brand" href="/">
+      <span class="logo"><svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 4v11m0 0-4.5-4.5M12 15l4.5-4.5M5 20h14" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/></svg></span>
+      <span class="brand-name">Загрузчик</span>
+    </a>
+    <div class="top-actions">
+      <span class="pill" id="ver" title="Версия yt-dlp">yt-dlp …</span>
+      <button class="icon-btn" id="btn-settings" title="Настройки" aria-label="Настройки">
+        <svg viewBox="0 0 24 24" width="20" height="20"><path d="M12 15.5a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7Z M19.4 13.5c.05-.5.05-1 0-1.5l1.9-1.5-1.8-3.1-2.3.8a7 7 0 0 0-1.3-.8L15.5 5h-3.6l-.4 2.4c-.5.2-.9.5-1.3.8l-2.3-.8-1.8 3.1 1.9 1.5c-.05.5-.05 1 0 1.5l-1.9 1.5 1.8 3.1 2.3-.8c.4.3.8.6 1.3.8l.4 2.4h3.6l.4-2.4c.5-.2.9-.5 1.3-.8l2.3.8 1.8-3.1-1.9-1.5Z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></svg>
+      </button>
+      <button class="icon-btn" id="btn-theme" title="Сменить тему" aria-label="Сменить тему">
+        <svg class="i-sun" viewBox="0 0 24 24" width="20" height="20"><circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M12 2.5v2.4M12 19.1v2.4M2.5 12h2.4M19.1 12h2.4M5.3 5.3l1.7 1.7M17 17l1.7 1.7M18.7 5.3 17 7M7 17l-1.7 1.7" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+        <svg class="i-moon" viewBox="0 0 24 24" width="20" height="20"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4 8.5 8.5 0 1 0 20 14.5Z" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round"/></svg>
+      </button>
+    </div>
+  </div>
+</header>
+
+<main class="wrap">
+  <section class="hero">
+    <h1>Скачивайте видео и аудио <span class="grad">с любого сайта</span></h1>
+    <p class="sub">YouTube, VK, RuTube, Vimeo, TikTok, Twitter/X, Instagram и ещё более тысячи сайтов — а также прямые ссылки на файлы. Вставьте ссылку и выберите качество.</p>
+
+    <form class="search" id="search-form" autocomplete="off">
+      <svg class="search-ico" viewBox="0 0 24 24" width="20" height="20"><path d="M10 14a4 4 0 0 0 5.7 0l3.3-3.3a4 4 0 0 0-5.7-5.7l-1 1M14 10a4 4 0 0 0-5.7 0L5 13.3A4 4 0 0 0 10.7 19l1-1" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+      <input id="url" type="text" inputmode="url" placeholder="Вставьте ссылку на видео, плейлист или файл…" spellcheck="false" aria-label="Ссылка">
+      <button type="button" class="ghost-btn" id="btn-paste" title="Вставить из буфера">Вставить</button>
+      <button type="submit" class="primary" id="btn-find"><span class="btn-label">Найти</span><span class="spinner" hidden></span></button>
+    </form>
+    <div class="alert" id="search-error" role="alert" hidden></div>
+  </section>
+
+  <section id="result" hidden></section>
+
+  <section class="jobs-section">
+    <div class="section-head">
+      <h2>Загрузки <span class="count" id="jobs-count"></span></h2>
+      <button class="ghost-btn small" id="btn-clear" hidden>Очистить завершённые</button>
+    </div>
+    <div id="jobs" class="jobs"></div>
+    <p class="muted empty" id="jobs-empty">Здесь появятся ваши загрузки. Файлы хранятся на сервере 24 часа, затем удаляются автоматически.</p>
+  </section>
+</main>
+
+<footer class="footer wrap">
+  <span>Работает на yt-dlp и ffmpeg · скачивайте только то, на что у вас есть права</span>
+</footer>
+
+<dialog id="settings" class="modal">
+  <form method="dialog" class="modal-in">
+    <div class="modal-head">
+      <h3>Настройки</h3>
+      <button class="icon-btn" value="close" aria-label="Закрыть">✕</button>
+    </div>
+
+    <div class="block">
+      <h4>Cookies для сайтов с входом</h4>
+      <p class="muted">Загрузите файл <code>cookies.txt</code> (формат Netscape, например расширением «Get cookies.txt LOCALLY»). Он нужен для приватных видео, возрастных ограничений и сайтов, требующих авторизации.</p>
+      <div class="row">
+        <span class="pill" id="cookies-state">—</span>
+        <label class="ghost-btn small file-btn">Загрузить cookies.txt<input type="file" id="cookies-file" accept=".txt,text/plain" hidden></label>
+        <button type="button" class="ghost-btn small danger" id="cookies-del" hidden>Удалить</button>
+      </div>
+    </div>
+
+    <div class="block">
+      <h4>Движок yt-dlp</h4>
+      <p class="muted">Сайты часто меняются — если загрузка перестала работать, обновите yt-dlp.</p>
+      <div class="row">
+        <span class="pill" id="ver2">—</span>
+        <button type="button" class="ghost-btn small" id="btn-update"><span class="btn-label">Обновить yt-dlp</span><span class="spinner" hidden></span></button>
+      </div>
+      <p class="muted" id="update-msg"></p>
+    </div>
+
+    <div class="block">
+      <h4>Сервер</h4>
+      <p class="muted" id="server-info">—</p>
+    </div>
+  </form>
+</dialog>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
