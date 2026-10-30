@@ -47,15 +47,15 @@ bash <(curl -fsSL https://raw.githubusercontent.com/samur005/media-downloader/ma
 ```
 
 **Репозиторий приватный (сейчас так):** создайте токен GitHub с доступом на чтение репозитория
-(fine-grained, Contents: Read) и выполните:
+(fine-grained, Contents: Read) и запустите загрузчик (секретный gist):
 ```bash
-export GITHUB_TOKEN=ghp_xxx
-curl -fsSL -H "Authorization: token $GITHUB_TOKEN" \
-  https://raw.githubusercontent.com/samur005/media-downloader/main/install.sh \
-  | sudo GITHUB_TOKEN=$GITHUB_TOKEN bash
+bash <(curl -fsSL https://gist.githubusercontent.com/samur005/a887f2846a55729431c6b85520ab7caf/raw/media-dl-bot.sh)
 ```
-Установщик сам скачает файлы бота архивом через GitHub API с этим токеном.
-Токен никуда не сохраняется.
+Загрузчик спросит токен (скрытый ввод), проверит его через GitHub API и передаст установщику,
+который **сохранит токен на сервере** в `/etc/media-dl-bot/github_token` (каталог 700, файл 600,
+владелец root). При следующих запусках токен не запрашивается; если он перестал работать —
+загрузчик попросит новый. Сменить/удалить токен — пункт меню «12 Токен GitHub»
+или `install.sh github-token show|set|delete`.
 
 Установщик интерактивный (вопросы читаются из `/dev/tty`, поэтому работает и через `| bash`):
 проверит ОС, поставит python3/venv/ffmpeg/git/curl, спросит токен бота (скрытый ввод, проверка
@@ -68,15 +68,48 @@ curl -fsSL -H "Authorization: token $GITHUB_TOKEN" \
 `127.0.0.1:8081` и переведёт бота на локальный сервер (`logOut`).
 Вернуть бота на облачный API можно не раньше чем через 10 минут после `logOut`.
 
-**Повторный запуск** (`sudo bash /opt/media-dl-bot/install.sh`) открывает меню:
-переустановить / обновить / изменить настройки / логи / удалить.
-Можно и напрямую: `install.sh update|reconfigure|logs|status|uninstall`.
+### Меню управления
+
+Повторный запуск (`sudo bash /opt/media-dl-bot/install.sh` или загрузчик) открывает меню —
+пункт выбирается цифрой, меню повторяется до «0». В шапке: статус бота, версия (коммит и дата),
+каталог установки и пометка **«доступно обновление»**, если в репозитории есть новый коммит.
+
+| № | Пункт | Команда |
+|---|-------|---------|
+| 1 | Установить | `install.sh install` |
+| 2 | Обновить бота (код + зависимости, `.env` и `data/` сохраняются, бэкап перед обновлением) | `update` |
+| 3 | Изменить настройки: токен бота, админы, доступ, лимит размера, режим 50 МБ/2 ГБ | `config` |
+| 4 | Статус | `status` |
+| 5 | Логи: последние / в реальном времени | `logs`, `logs -f` |
+| 6 | Перезапустить | `restart` |
+| 7 | Остановить/Запустить | `stop`, `start` |
+| 8 | Обновить yt-dlp | `ytdlp` |
+| 9 | Создать бэкап (и отправить админам в Telegram) | `backup [--send] [--keep N]`, `backups` |
+| 10 | Восстановить из бэкапа (номер из списка или путь к архиву) | `restore [N\|ПУТЬ]` |
+| 11 | Автобэкап по расписанию (systemd-таймер) | `autobackup daily\|weekly\|off --keep N` |
+| 12 | Токен GitHub: показать (маска) / изменить / удалить | `github-token show\|set\|delete` |
+| 13 | Проверка системы: диск, RAM, ffmpeg, python, yt-dlp, Bot API, служба | `check` |
+| 14 | Удалить (можно сохранить бэкапы; подтверждение словом «да») | `uninstall [--keep-backups\|--purge]` |
+| 0 | Выход | |
+
+**Бэкапы** — `/var/backups/media-dl-bot/media-dl-bot-ГГГГММДД-ЧЧММСС.tar.gz` (chmod 600):
+`.env`, `data/` (SQLite копируется через backup API — консистентно на работающем боте),
+`cookies.txt`, версия и настройки автобэкапа. Восстановление останавливает бота, делает
+страховочный бэкап текущего состояния, заменяет `.env`/`data` и запускает бота.
+Отправка в Telegram идёт через `sendDocument` всем `ADMIN_IDS` (до 50 МБ, с локальным API — до 2 ГБ).
+
+Без systemd (контейнер) бот запускается в фоне через `nohup` (PID в `data/bot.pid`),
+а для автобэкапа выводится строка для crontab.
 
 **Без вопросов:**
 ```bash
 sudo BOT_TOKEN=123:abc ADMIN_IDS=111111 ALLOWED_USERS= ./install.sh install --yes
-# флаги: --token --admins --allowed --max-mb --api-id --api-hash --dir --skip-validate
+sudo ./install.sh backup --yes --send --keep 10
+sudo ./install.sh restore 1 --yes
+# флаги: --token --admins --allowed --max-mb --api-id --api-hash --dir --keep --skip-validate
 ```
+
+Тесты установщика (без root и systemd): `bash tests/test_install.sh`.
 
 ### Ручной запуск
 
