@@ -6,3 +6,7 @@ build/
 local.properties
 *.apk
 downloads/
+telegram-bot/.env
+telegram-bot/data/
+telegram-bot/cookies.txt
+.pytest_cache/
