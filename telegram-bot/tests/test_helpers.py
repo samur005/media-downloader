@@ -50,7 +50,8 @@ def test_build_options_low_source():
 def test_ytdlp_format():
     assert "height<=720" in H.ytdlp_format("v720", MB)["format"]
     a = H.ytdlp_format("a192", MB)
-    assert a["postprocessors"][0]["preferredquality"] == "192"
+    ex = next(p for p in a["postprocessors"] if p["key"] == "FFmpegExtractAudio")
+    assert ex["preferredquality"] == "192" and ex["preferredcodec"] == "mp3"
     assert H.ytdlp_format("best", MB)["merge_output_format"] == "mp4"
 
 
@@ -87,3 +88,24 @@ def test_db_admins_and_stats(tmp_path):
     assert db.today_count(5) == 1
     db.set("max_mb", 100)
     assert db.get("max_mb") == "100"
+
+
+def test_audio_has_metadata_and_thumbnail():
+    a = H.ytdlp_format("a320", MB)
+    keys = [p["key"] for p in a["postprocessors"]]
+    for k in ("MetadataParser", "FFmpegExtractAudio", "FFmpegMetadata", "EmbedThumbnail"):
+        assert k in keys
+    assert keys.index("FFmpegExtractAudio") < keys.index("FFmpegMetadata") < keys.index("EmbedThumbnail")
+    assert a["writethumbnail"] is True and a["restrictfilenames"] is False
+    conv = next(p for p in a["postprocessors"] if p["key"] == "FFmpegThumbnailsConvertor")
+    assert conv["format"] == "jpg"
+    acts = next(p for p in a["postprocessors"] if p["key"] == "MetadataParser")["actions"]
+    tos = {t for _, _, t in acts}
+    assert {"%(meta_artist)s", "%(meta_title)s"} <= tos
+    assert "artist" in H.AUDIO_OUTTMPL and "title" in H.AUDIO_OUTTMPL
+
+
+def test_sanitize_name():
+    assert H.sanitize_name('AC/DC - Back: In "Black"?') == "ACDC - Back In Black"
+    assert H.sanitize_name("Кино - Группа крови") == "Кино - Группа крови"
+    assert H.sanitize_name("  ..  ") == "audio"

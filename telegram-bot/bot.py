@@ -745,6 +745,7 @@ async def run_job(jid: str, item: dict, bot: Bot):
     tmp = Path(tempfile.mkdtemp(dir=DOWNLOAD_DIR))
     loop = asyncio.get_running_loop()
     state = {"last": 0.0, "text": ""}
+    info: dict = {}
 
     def hook(d):
         if d.get("status") != "downloading":
@@ -771,11 +772,20 @@ async def run_job(jid: str, item: dict, bot: Bot):
             if code == "file":
                 path = await asyncio.to_thread(direct_download, url, tmp, limit, hook)
             else:
+                is_audio = code.startswith("a")
+                outtmpl = H.AUDIO_OUTTMPL if is_audio else "%(title).80s.%(ext)s"
                 opts = {**ydl_base(), **H.ytdlp_format(code, limit),
-                        "outtmpl": str(tmp / "%(title).80s.%(ext)s"), "progress_hooks": [hook],
+                        "outtmpl": str(tmp / outtmpl), "progress_hooks": [hook],
                         "noplaylist": True}
-                await asyncio.to_thread(lambda: yt_dlp.YoutubeDL(opts).download([url]))
-                files = [p for p in tmp.iterdir() if p.is_file() and not p.name.endswith(".part")]
+
+                def _dl():
+                    with yt_dlp.YoutubeDL(opts) as y:
+                        return y.extract_info(url, download=True)
+                info = await asyncio.to_thread(_dl) or {}
+                if info.get("_type") == "playlist" and info.get("entries"):
+                    info = next((e for e in info["entries"] if e), {}) or {}
+                files = [p for p in tmp.iterdir() if p.is_file() and not p.name.endswith(".part")
+                         and p.suffix.lower() not in (".jpg", ".jpeg", ".png", ".webp")]
                 if not files:
                     raise RuntimeError("файл не получен")
                 path = max(files, key=lambda p: p.stat().st_size)
@@ -787,7 +797,26 @@ async def run_job(jid: str, item: dict, bot: Bot):
             f = FSInputFile(path, filename=path.name)
             ext = path.suffix.lower()
             if code.startswith("a") or ext in (".mp3", ".m4a", ".ogg", ".opus"):
-                await bot.send_audio(chat, f, title=path.stem, request_timeout=1800)
+                performer = (info.get("artist") or info.get("uploader") or info.get("channel")
+                             or "").strip() or None
+                title = (info.get("track") or info.get("title") or path.stem).strip()
+                nice = H.sanitize_name(f"{performer} - {title}" if performer else title) + ext
+                thumb = next((p for p in tmp.iterdir()
+                              if p.suffix.lower() in (".jpg", ".jpeg")), None)
+                if thumb:  # Telegram: jpeg <=320px, <200 КБ
+                    small = tmp / "_thumb320.jpg"
+                    try:
+                        subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", str(thumb), "-vf",
+                                        "scale=320:320:force_original_aspect_ratio=decrease",
+                                        "-q:v", "5", str(small)], timeout=30, check=True)
+                        thumb = small
+                    except Exception:  # noqa: BLE001
+                        pass
+                await bot.send_audio(chat, FSInputFile(path, filename=nice), title=title[:64],
+                                     performer=(performer or "")[:64] or None,
+                                     duration=int(info["duration"]) if info.get("duration") else None,
+                                     thumbnail=FSInputFile(thumb) if thumb else None,
+                                     request_timeout=1800)
             elif ext in (".mp4", ".mov") and code != "file":
                 await bot.send_video(chat, f, supports_streaming=True, request_timeout=1800)
             else:

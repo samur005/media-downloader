@@ -536,6 +536,29 @@ def build_label(r: JobReq) -> str:
     return f"{pl}{q} · {r.container}"
 
 
+# ID3-теги (исполнитель/название/альбом) и обложка для аудио
+AUDIO_META_ARGS = [
+    "--embed-metadata",
+    "--parse-metadata", "%(artist,uploader,channel)s:%(meta_artist)s",
+    "--parse-metadata", "%(track,title)s:%(meta_title)s",
+    "--parse-metadata", "%(album,playlist_title|)s:%(meta_album)s",
+    "--embed-thumbnail", "--convert-thumbnails", "jpg",
+]
+AUDIO_OUTTMPL = "%(artist,uploader,channel|Unknown).80B - %(track,title).120B.%(ext)s"
+AUDIO_OUTTMPL_PL = "%(playlist_index)03d - %(artist,uploader,channel|Unknown).60B - %(track,title).100B.%(ext)s"
+
+
+def content_disposition(name: str) -> str:
+    """attachment с ASCII-запасным именем и RFC 5987 filename*=UTF-8''..."""
+    from urllib.parse import quote
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    ascii_name = re.sub(r'[^A-Za-z0-9 ._()\[\]-]', "_", ascii_name).strip()
+    if not re.search(r"[A-Za-z0-9]", ascii_name.rsplit(".", 1)[0]):
+        ext = name.rsplit(".", 1)[1] if "." in name else ""
+        ascii_name = "download" + (f".{ext}" if ext.isascii() else "")
+    return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(name, safe='')}"
+
+
 def format_args(r: JobReq) -> list[str]:
     a: list[str] = []
     if r.mode == "audio":
@@ -547,7 +570,7 @@ def format_args(r: JobReq) -> list[str]:
             a += ["-f", "ba[acodec=opus]/ba/b", "-x", "--audio-format", "opus"]
         else:
             a += ["-f", "ba/b", "-x", "--audio-format", "best"]
-        a += ["--embed-metadata"]
+        a += AUDIO_META_ARGS
         return a
     h = r.height
     if h:
@@ -590,11 +613,12 @@ async def run_ytdlp_job(j: dict, r: JobReq, jdir: Path):
             "%(progress.fragment_index)s|%(progress.fragment_count)s")
     args += ["--newline", "--progress-template", tmpl, "--windows-filenames", "--trim-filenames", "200",
              "--no-mtime", "--concurrent-fragments", "4", "-P", str(jdir)]
+    audio = r.mode == "audio"
     if r.playlist:
         args += ["--yes-playlist", "--playlist-end", str(MAX_PLAYLIST), "-i", "-o",
-                 "%(playlist_index)03d - %(title).120B [%(id)s].%(ext)s"]
+                 AUDIO_OUTTMPL_PL if audio else "%(playlist_index)03d - %(title).120B [%(id)s].%(ext)s"]
     else:
-        args += ["--no-playlist", "-o", "%(title).150B [%(id)s].%(ext)s"]
+        args += ["--no-playlist", "-o", AUDIO_OUTTMPL if audio else "%(title).150B [%(id)s].%(ext)s"]
     args += format_args(r)
     args += ["--", j["url"]]
 
@@ -880,7 +904,8 @@ async def api_file(jid: str):
     path = JOBS_DIR / jid / j["filename"]
     if not path.is_file():
         raise UserError("Файл удалён с сервера.", 404)
-    return FileResponse(path, filename=j["filename"], media_type="application/octet-stream")
+    return FileResponse(path, media_type="application/octet-stream",
+                        headers={"Content-Disposition": content_disposition(j["filename"])})
 
 
 @app.get("/api/events")

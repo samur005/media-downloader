@@ -143,14 +143,47 @@ def ytdlp_format(code: str, max_bytes: int) -> dict:
         }
     if code.startswith("a"):
         br = int(code[1:])
-        return {
-            "format": "ba/b",
-            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "mp3",
-                                "preferredquality": str(br)}],
-        }
+        return audio_opts(br)
     if code == "best":
         return {"format": f"bv*+ba{lim}/b{lim}/bv*+ba/b", "merge_output_format": "mp4"}
     raise ValueError(f"unknown code {code}")
+
+
+AUDIO_OUTTMPL = "%(artist,uploader,channel|Unknown)s - %(track,title)s.%(ext)s"
+_ILLEGAL = re.compile(r'[\x00-\x1f<>:"/\\|?*]')
+
+
+def sanitize_name(name: str, default: str = "audio", maxlen: int = 150) -> str:
+    """Убрать недопустимые в именах файлов символы, сохранив кириллицу и пробелы."""
+    name = _ILLEGAL.sub("", name or "")
+    name = re.sub(r"\s+", " ", name).strip(" .")
+    return name[:maxlen].strip(" .") or default
+
+
+def audio_opts(br: int) -> dict:
+    """Опции yt-dlp для MP3 с ID3-тегами (title/artist/album) и обложкой."""
+    try:
+        from yt_dlp.postprocessor.metadataparser import MetadataParserPP
+        interp = MetadataParserPP.Actions.INTERPRET
+    except Exception:  # noqa: BLE001 — для тестов без yt-dlp
+        interp = "interpret"
+    return {
+        "format": "ba/b",
+        "writethumbnail": True,
+        "restrictfilenames": False,
+        "windowsfilenames": True,
+        "postprocessors": [
+            {"key": "MetadataParser", "when": "pre_process", "actions": [
+                (interp, "%(artist,uploader,channel)s", "%(meta_artist)s"),
+                (interp, "%(track,title)s", "%(meta_title)s"),
+                (interp, "%(album,playlist_title|)s", "%(meta_album)s"),
+            ]},
+            {"key": "FFmpegExtractAudio", "preferredcodec": "mp3", "preferredquality": str(br)},
+            {"key": "FFmpegThumbnailsConvertor", "format": "jpg", "when": "before_dl"},
+            {"key": "FFmpegMetadata", "add_metadata": True, "add_chapters": False},
+            {"key": "EmbedThumbnail", "already_have_thumbnail": True},
+        ],
+    }
 
 
 def human_error(err: str) -> str:

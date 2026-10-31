@@ -104,9 +104,12 @@ object DownloadManager {
                 val req = YoutubeDLRequest(job.url)
                 Engine.commonOptions(req)
                 req.addOption("--newline")
-                req.addOption("-o", dir.absolutePath + "/%(title).120B.%(ext)s")
-                req.addOption("--playlist-items", "1")
                 val opt = job.option
+                val outTmpl = if (opt.kind == Kind.VIDEO) "%(title).120B.%(ext)s"
+                    else "%(artist,uploader,channel|Unknown).80B - %(track,title).120B.%(ext)s"
+                req.addOption("-o", dir.absolutePath + "/" + outTmpl)
+                req.addOption("--windows-filenames")
+                req.addOption("--playlist-items", "1")
                 if (opt.kind == Kind.VIDEO) {
                     req.addOption("-S", "res,vcodec:h264,acodec:m4a")
                     req.addOption("-f", opt.format ?: "bv*+ba/b")
@@ -116,7 +119,13 @@ object DownloadManager {
                     req.addOption("-x")
                     req.addOption("--audio-format", opt.audioFormat ?: "mp3")
                     req.addOption("--audio-quality", "0")
+                    // ID3-теги: исполнитель/название/альбом + обложка
                     req.addOption("--embed-metadata")
+                    req.addOption("--parse-metadata", "%(artist,uploader,channel)s:%(meta_artist)s")
+                    req.addOption("--parse-metadata", "%(track,title)s:%(meta_title)s")
+                    req.addOption("--parse-metadata", "%(album,playlist_title|)s:%(meta_album)s")
+                    req.addOption("--embed-thumbnail")
+                    req.addOption("--convert-thumbnails", "jpg")
                 }
                 var streamIdx = 0
                 val streams = opt.streams.coerceAtLeast(1)
@@ -138,7 +147,7 @@ object DownloadManager {
                         }
                     }
                 }
-                val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && !it.name.endsWith(".temp") }
+                val files = dir.listFiles()?.filter { it.isFile && !it.name.endsWith(".part") && !it.name.endsWith(".ytdl") && !it.name.endsWith(".temp") && !it.name.endsWith(".jpg") && !it.name.endsWith(".webp") }
                     ?.sortedByDescending { it.length() } ?: emptyList()
                 produced = files.firstOrNull() ?: throw IllegalStateException("Файл не был создан (yt-dlp ничего не скачал)")
                 name = produced.name
