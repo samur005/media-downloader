@@ -74,34 +74,53 @@ def _fsize(f: dict, duration) -> float | None:
     s = f.get("filesize_approx")
     if s:
         return float(s)
-    # vbr для видео, abr для аудио, иначе tbr
     br = f.get("vbr") or f.get("abr") or f.get("tbr")
     if br and duration:
         return float(br) * 1000 / 8 * float(duration)
     return None
 
 
+def _is_dash(f: dict) -> bool:
+    """Предпочитаем DASH (https) перед HLS/m3u8 — именно их выбирает yt-dlp."""
+    proto = (f.get("protocol") or "").lower()
+    return "m3u8" not in proto and "hls" not in proto
+
+
 def estimate_video_size(formats: list[dict], height: int, duration) -> float | None:
-    """Оценка размера: лучшее видео <= height + лучшее аудио (если видео без звука)."""
+    """Оценка размера: лучшее видео <= height + лучшее аудио (если видео без звука).
+
+    Предпочитаем DASH-форматы (https), т.к. реальный селектор бота выбирает их,
+    а не HLS/m3u8 с завышенным битрейтом.
+    """
     vids = [f for f in formats if f.get("vcodec") not in (None, "none") and f.get("height")
             and int(f["height"]) <= height]
     if not vids:
         return None
-    # выбираем макс. высоту, затем макс. битрейт, предпочитая форматы с известным размером
+
+    dash = [f for f in vids if _is_dash(f)]
+    candidates = dash if dash else vids
+
     def vkey(f):
         has_size = 1 if (f.get("filesize") or f.get("filesize_approx")) else 0
-        return (int(f["height"]), f.get("tbr") or f.get("vbr") or 0, has_size)
-    v = max(vids, key=vkey)
+        # высота, затем наличие размера, затем битрейт (выше = лучше качество среди равных)
+        return (int(f["height"]), has_size, f.get("tbr") or f.get("vbr") or 0)
+
+    v = max(candidates, key=vkey)
     vs = _fsize(v, duration)
     if vs is None:
         return None
+
     if v.get("acodec") in (None, "none"):
         auds = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
         if auds:
+            dash_a = [f for f in auds if _is_dash(f)]
+            acand = dash_a if dash_a else auds
+
             def akey(f):
                 has_size = 1 if (f.get("filesize") or f.get("filesize_approx")) else 0
                 return (f.get("abr") or f.get("tbr") or 0, has_size)
-            a = max(auds, key=akey)
+
+            a = max(acand, key=akey)
             vs += _fsize(a, duration) or 0
     return vs
 
@@ -120,7 +139,6 @@ def build_options(info: dict, max_bytes: int) -> list[tuple[str, str]]:
     if heights:
         top = max(heights)
         for h in VIDEO_HEIGHTS:
-            # предлагаем высоту, если есть исходник такого или большего качества
             if top < h and h != min(VIDEO_HEIGHTS):
                 continue
             if h > top and top < min(VIDEO_HEIGHTS):
