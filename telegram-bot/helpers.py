@@ -9,7 +9,7 @@ DIRECT_EXT = {
     "mp4", "mkv", "webm", "mov", "avi", "mp3", "m4a", "ogg", "opus", "flac", "wav",
     "zip", "rar", "7z", "pdf", "jpg", "jpeg", "png", "gif",
 }
-VIDEO_HEIGHTS = (1080, 720, 480, 360)
+VIDEO_HEIGHTS = (2160, 1440, 1080, 720, 480, 360)
 AUDIO_BITRATES = (320, 192, 128)
 
 
