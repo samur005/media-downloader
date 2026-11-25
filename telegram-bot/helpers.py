@@ -160,20 +160,39 @@ def build_options(info: dict, max_bytes: int) -> list[tuple[str, str]]:
 
 
 def ytdlp_format(code: str, max_bytes: int) -> dict:
-    """Опции yt-dlp для кода кнопки."""
+    """Опции yt-dlp для кода кнопки.
+
+    Для видео сначала пытаемся взять совместимые с MP4 форматы
+    (H.264 + AAC), чтобы ffmpeg мог просто перепаковать без конверсии.
+    Иначе падаем на лучшее доступное.
+    """
     lim = f"[filesize<{max_bytes}]"
     if code.startswith("v"):
         h = int(code[1:])
+        # Сначала совместимые с remux в mp4 (avc1 + aac),
+        # затем mp4+любое аудио, затем любой best
+        fmt = (
+            f"bv*[vcodec^=avc1][height<={h}]{lim}+ba[acodec^=mp4a]/"
+            f"bv*[ext=mp4][height<={h}]{lim}+ba[ext=m4a]/"
+            f"bv*[height<={h}]{lim}+ba/"
+            f"bv*[height<={h}]+ba/"
+            f"b[height<={h}]{lim}/"
+            f"b[height<={h}]"
+        )
         return {
-            "format": (f"bv*[height<={h}]{lim}+ba/bv*[height<={h}]+ba/"
-                       f"b[height<={h}]{lim}/b[height<={h}]"),
+            "format": fmt,
             "merge_output_format": "mp4",
+            "postprocessor_args": {"ffmpeg": ["-c", "copy", "-movflags", "+faststart"]},
         }
     if code.startswith("a"):
         br = int(code[1:])
         return audio_opts(br)
     if code == "best":
-        return {"format": f"bv*+ba{lim}/b{lim}/bv*+ba/b", "merge_output_format": "mp4"}
+        return {
+            "format": f"bv*[vcodec^=avc1]+ba[acodec^=mp4a]{lim}/bv*+ba{lim}/b{lim}/bv*+ba/b",
+            "merge_output_format": "mp4",
+            "postprocessor_args": {"ffmpeg": ["-c", "copy", "-movflags", "+faststart"]},
+        }
     raise ValueError(f"unknown code {code}")
 
 
@@ -228,6 +247,8 @@ def human_error(err: str) -> str:
         return "🌍 Контент недоступен в регионе сервера."
     if "unavailable" in e or "404" in e or "removed" in e:
         return "❌ Видео недоступно или удалено."
+    if "conversion failed" in e or "postprocessing" in e:
+        return "⚠️ Ошибка слияния видео и аудио. Попробуйте другое качество или повторите позже."
     return "⚠️ Не удалось обработать ссылку: " + err[:300]
 
 
