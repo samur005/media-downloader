@@ -162,36 +162,38 @@ def build_options(info: dict, max_bytes: int) -> list[tuple[str, str]]:
 def ytdlp_format(code: str, max_bytes: int) -> dict:
     """Опции yt-dlp для кода кнопки.
 
-    Для видео сначала пытаемся взять совместимые с MP4 форматы
-    (H.264 + AAC), чтобы ffmpeg мог просто перепаковать без конверсии.
-    Иначе падаем на лучшее доступное.
+    Стратегия:
+    1. На запрошенной высоте предпочитаем H.264+AAC (чистый remux в MP4).
+    2. Если нет — лучшее доступное на этой высоте (VP9/AV1),
+       сливаем в MKV (формат терпим к любым кодекам, без конверсии).
     """
     lim = f"[filesize<{max_bytes}]"
     if code.startswith("v"):
         h = int(code[1:])
-        # Сначала совместимые с remux в mp4 (avc1 + aac),
-        # затем mp4+любое аудио, затем любой best
+        # Сначала точно на нужной высоте совместимые с MP4,
+        # затем любой на этой высоте, затем совместимые ниже
         fmt = (
-            f"bv*[vcodec^=avc1][height<={h}]{lim}+ba[acodec^=mp4a]/"
-            f"bv*[ext=mp4][height<={h}]{lim}+ba[ext=m4a]/"
+            f"bv*[height={h}][vcodec^=avc1]{lim}+ba[acodec^=mp4a]/"
+            f"bv*[height={h}][ext=mp4]{lim}+ba[ext=m4a]/"
+            f"bv*[height={h}]{lim}+ba/"
+            f"bv*[height<={h}][vcodec^=avc1]{lim}+ba[acodec^=mp4a]/"
             f"bv*[height<={h}]{lim}+ba/"
-            f"bv*[height<={h}]+ba/"
-            f"b[height<={h}]{lim}/"
             f"b[height<={h}]"
         )
+        # Если взяли не-совместимый формат, сливаем в mkv
         return {
             "format": fmt,
-            "merge_output_format": "mp4",
-            "postprocessor_args": {"ffmpeg": ["-c", "copy", "-movflags", "+faststart"]},
+            "merge_output_format": "mkv",
+            "postprocessor_args": {"ffmpeg": ["-c", "copy"]},
         }
     if code.startswith("a"):
         br = int(code[1:])
         return audio_opts(br)
     if code == "best":
         return {
-            "format": f"bv*[vcodec^=avc1]+ba[acodec^=mp4a]{lim}/bv*+ba{lim}/b{lim}/bv*+ba/b",
-            "merge_output_format": "mp4",
-            "postprocessor_args": {"ffmpeg": ["-c", "copy", "-movflags", "+faststart"]},
+            "format": f"bv*+ba{lim}/b{lim}/bv*+ba/b",
+            "merge_output_format": "mkv",
+            "postprocessor_args": {"ffmpeg": ["-c", "copy"]},
         }
     raise ValueError(f"unknown code {code}")
 
