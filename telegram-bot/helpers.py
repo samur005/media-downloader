@@ -67,37 +67,47 @@ def fmt_size(b) -> str:
 
 
 def _fsize(f: dict, duration) -> float | None:
-    s = f.get("filesize") or f.get("filesize_approx")
+    """Размер потока: предпочитаем точный filesize, затем approx, иначе оценка по битрейту."""
+    s = f.get("filesize")
     if s:
         return float(s)
-    tbr = f.get("tbr")
-    if tbr and duration:
-        return tbr * 1000 / 8 * duration
+    s = f.get("filesize_approx")
+    if s:
+        return float(s)
+    # vbr для видео, abr для аудио, иначе tbr
+    br = f.get("vbr") or f.get("abr") or f.get("tbr")
+    if br and duration:
+        return float(br) * 1000 / 8 * float(duration)
     return None
 
 
 def estimate_video_size(formats: list[dict], height: int, duration) -> float | None:
-    """Оценка размера: лучшее видео <= height + лучшее аудио."""
+    """Оценка размера: лучшее видео <= height + лучшее аудио (если видео без звука)."""
     vids = [f for f in formats if f.get("vcodec") not in (None, "none") and f.get("height")
-            and f["height"] <= height]
+            and int(f["height"]) <= height]
     if not vids:
         return None
-    best_h = max(f["height"] for f in vids)
-    cand = [f for f in vids if f["height"] == best_h]
-    v = max(cand, key=lambda f: (f.get("tbr") or 0))
+    # выбираем макс. высоту, затем макс. битрейт, предпочитая форматы с известным размером
+    def vkey(f):
+        has_size = 1 if (f.get("filesize") or f.get("filesize_approx")) else 0
+        return (int(f["height"]), f.get("tbr") or f.get("vbr") or 0, has_size)
+    v = max(vids, key=vkey)
     vs = _fsize(v, duration)
     if vs is None:
         return None
     if v.get("acodec") in (None, "none"):
         auds = [f for f in formats if f.get("vcodec") == "none" and f.get("acodec") not in (None, "none")]
         if auds:
-            a = max(auds, key=lambda f: (f.get("abr") or f.get("tbr") or 0))
+            def akey(f):
+                has_size = 1 if (f.get("filesize") or f.get("filesize_approx")) else 0
+                return (f.get("abr") or f.get("tbr") or 0, has_size)
+            a = max(auds, key=akey)
             vs += _fsize(a, duration) or 0
     return vs
 
 
 def available_heights(formats: list[dict]) -> set[int]:
-    return {f["height"] for f in formats
+    return {int(f["height"]) for f in formats
             if f.get("vcodec") not in (None, "none") and f.get("height")}
 
 
