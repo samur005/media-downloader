@@ -52,7 +52,7 @@ def test_ytdlp_format():
     a = H.ytdlp_format("a192", MB)
     ex = next(p for p in a["postprocessors"] if p["key"] == "FFmpegExtractAudio")
     assert ex["preferredquality"] == "192" and ex["preferredcodec"] == "mp3"
-    assert H.ytdlp_format("best", MB)["merge_output_format"] == "mp4"
+    assert H.ytdlp_format("best", MB)["merge_output_format"] == "mkv"
 
 
 def test_errors_ru():

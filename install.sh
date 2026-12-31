@@ -12,6 +12,8 @@ INSTALL_DIR="${INSTALL_DIR:-/opt/media-dl-bot}"
 CONF_DIR="${CONF_DIR:-/etc/media-dl-bot}"
 BACKUP_DIR="${BACKUP_DIR:-/var/backups/media-dl-bot}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
+SELF_UPDATE_LIB="${SELF_UPDATE_LIB:-/usr/local/lib/media-dl-bot}"
+SELF_UPDATE_STATE="${SELF_UPDATE_STATE:-/var/lib/media-dl-bot-update}"
 API_CONTAINER="telegram-bot-api"
 API_PORT="${API_PORT:-8081}"
 GH_TOKEN_FILE="$CONF_DIR/github_token"
@@ -387,6 +389,18 @@ fetch_sources() {
       || die "Не удалось скачать репозиторий. Приватный репозиторий? Сохраните токен GitHub (пункт 12)."
     ver="${rc:-$BRANCH}"
   fi
+  if ! python3 - "$tmp/telegram-bot/bot.py" <<'PY'
+import ast, sys
+p = sys.argv[1]
+tree = ast.parse(open(p, encoding="utf-8").read(), p)
+names = {n.name for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+if not {"main", "ydl_base", "run_job"} <= names:
+    sys.exit("bot.py неполный")
+PY
+  then
+    [[ "$tmp" != "$src" ]] && rm -rf "$tmp"
+    die "Загруженный bot.py повреждён или неполный. Установленные файлы не изменены."
+  fi
   mkdir -p "$dest"
   # .env, data и cookies сохраняются при обновлении
   (cd "$tmp/telegram-bot" && tar -cf - --exclude=.env --exclude=data --exclude=cookies.txt \
@@ -396,6 +410,10 @@ fetch_sources() {
   fi
   chmod +x "$INSTALL_DIR/install.sh" 2>/dev/null || true
   printf '%s\n' "$ver" >"$(VERSION_FILE)"
+  # Храним отдельную копию установщика, недоступную для записи пользователю бота.
+  if [[ -f "$tmp/install.sh" && "$tmp" != "$INSTALL_DIR" ]] && { [[ $EUID -eq 0 ]] || [[ $NO_ROOT_CHECK == 1 ]]; }; then
+    save_trusted_installer "$tmp/install.sh"
+  fi
   [[ "$tmp" != "$src" ]] && rm -rf "$tmp"
   ok "Файлы в $dest (версия: $ver)"
 }
@@ -538,6 +556,7 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 UNIT
+  setup_self_update
   systemctl daemon-reload
   systemctl enable --now "$SERVICE-update.timer" >/dev/null
   systemctl enable "$SERVICE" >/dev/null
@@ -545,6 +564,115 @@ UNIT
   sleep 3
   systemctl --no-pager --lines=10 status "$SERVICE" || true
   ok "Служба $SERVICE запущена, ежедневное обновление yt-dlp включено"
+}
+
+# ================= Обновление из Telegram =================
+SELF_UPDATE_REQUEST() { printf '%s' "$INSTALL_DIR/telegram-bot/data/update-bot.request"; }
+
+save_trusted_installer() {
+  local file="$1" target="$SELF_UPDATE_LIB/install.sh" t
+  mkdir -p "$SELF_UPDATE_LIB"
+  chmod 755 "$SELF_UPDATE_LIB"
+  [[ $EUID -ne 0 ]] || chown root:root "$SELF_UPDATE_LIB"
+  t="$(mktemp "$SELF_UPDATE_LIB/.install.XXXXXX")"
+  cp -f "$file" "$t"
+  chmod 700 "$t"
+  [[ $EUID -ne 0 ]] || chown root:root "$t"
+  mv -f "$t" "$target"
+}
+
+setup_self_update() {
+  has_systemd || return 0
+  local current t k
+  current="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  if [[ ! -f "$SELF_UPDATE_LIB/install.sh" ]]; then
+    if [[ "$current" == "$INSTALL_DIR/install.sh" ]]; then
+      warn "Обновление из Telegram не настроено: запустите свежий установщик командой из README."
+      return 0
+    fi
+    save_trusted_installer "$current"
+  fi
+  mkdir -p "$SYSTEMD_DIR" "$SELF_UPDATE_STATE" "$INSTALL_DIR/telegram-bot/data"
+  chmod 755 "$SELF_UPDATE_STATE"
+  [[ $EUID -ne 0 ]] || chown root:root "$SELF_UPDATE_STATE"
+
+  t="$(mktemp "$SELF_UPDATE_LIB/.run.XXXXXX")"
+  {
+    printf '#!/usr/bin/env bash\n'
+    printf 'exec /usr/bin/env -i PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root'
+    for k in INSTALL_DIR CONF_DIR BACKUP_DIR SYSTEMD_DIR BOT_USER SELF_UPDATE_LIB SELF_UPDATE_STATE REPO BRANCH API_PORT; do
+      printf ' %s=%q' "$k" "${!k}"
+    done
+    printf ' FORCE_DOWNLOAD=1 /bin/bash %q self-update --yes\n' "$SELF_UPDATE_LIB/install.sh"
+  } >"$t"
+  chmod 700 "$t"
+  [[ $EUID -ne 0 ]] || chown root:root "$t"
+  mv -f "$t" "$SELF_UPDATE_LIB/run-update"
+
+  cat >"$SYSTEMD_DIR/$SERVICE-selfupdate.service" <<UNIT
+[Unit]
+Description=Update $SERVICE on administrator request
+
+[Service]
+Type=oneshot
+User=root
+WorkingDirectory=/
+ExecStart=$SELF_UPDATE_LIB/run-update
+TimeoutStartSec=30min
+UNIT
+  cat >"$SYSTEMD_DIR/$SERVICE-selfupdate.path" <<UNIT
+[Unit]
+Description=Watch for $SERVICE update requests
+
+[Path]
+PathExists=$(SELF_UPDATE_REQUEST)
+Unit=$SERVICE-selfupdate.service
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  systemctl daemon-reload
+  systemctl enable --now "$SERVICE-selfupdate.path" >/dev/null
+  ok "Обновление из Telegram включено"
+}
+
+write_self_update_state() {
+  local t
+  mkdir -p "$SELF_UPDATE_STATE"
+  chmod 755 "$SELF_UPDATE_STATE"
+  t="$(mktemp "$SELF_UPDATE_STATE/.state.XXXXXX")"
+  printf '{"status":"%s","code":%s,"time":%s}\n' "$1" "$2" "$(date +%s)" >"$t"
+  chmod 644 "$t"
+  mv -f "$t" "$SELF_UPDATE_STATE/status.json"
+}
+
+do_self_update() {
+  check_root
+  local req rc=0
+  req="$(SELF_UPDATE_REQUEST)"
+  # Удаляем запрос с правами пользователя бота: root не должен идти по его символическим ссылкам.
+  if [[ $EUID -eq 0 ]] && id "$BOT_USER" >/dev/null 2>&1; then
+    runuser -u "$BOT_USER" -- rm -rf -- "$req"
+  else
+    rm -rf -- "$req"
+  fi
+  if [[ -e "$req" || -L "$req" ]]; then
+    die "Не удалось удалить запрос на обновление"
+  fi
+  write_self_update_state running 0
+  rc=0
+  trap - ERR
+  set +e
+  ( trap 'exit 1' ERR; set -e; FORCE_DOWNLOAD=1; do_update ) </dev/null
+  rc=$?
+  set -e
+  trap 'die "Ошибка в строке $LINENO. Действие прервано."' ERR
+  if [[ $rc -eq 0 ]]; then
+    write_self_update_state success 0
+  else
+    write_self_update_state failed "$rc"
+  fi
+  return "$rc"
 }
 
 # ================= Бэкапы =================
@@ -583,7 +711,7 @@ backup_create() { # печатает путь архива в последней
   cp -p "$bot/.env" "$stage/backup/.env"
   if [[ -d "$bot/data" ]]; then
     (cd "$bot/data" && tar -cf - --exclude='*.db' --exclude='*.db-wal' --exclude='*.db-shm' \
-       --exclude='*.pid' --exclude='*.log' --exclude='*.log.*' .) | (cd "$stage/backup/data" && tar -xf -)
+       --exclude='*.pid' --exclude='*.log' --exclude='*.log.*' --exclude='./update-bot.request' --exclude='./update-bot.pending' .) | (cd "$stage/backup/data" && tar -xf -)
     for f in "$bot"/data/*.db; do
       [[ -e "$f" ]] || continue
       sqlite_copy "$f" "$stage/backup/data/$(basename "$f")"
@@ -768,6 +896,7 @@ do_update() {
   check_root; need_installed; detect_os
   step "Бэкап перед обновлением"; backup_create
   fetch_sources; setup_user_venv
+  setup_self_update
   svc_restart && ok "Бот обновлён и перезапущен ($(local_version))"
 }
 
@@ -887,12 +1016,13 @@ do_uninstall() {
   fi
   svc_stop
   if has_systemd; then
-    systemctl disable --now "$SERVICE" "$SERVICE-update.timer" "$SERVICE-backup.timer" >/dev/null 2>&1 || true
+    systemctl disable --now "$SERVICE" "$SERVICE-update.timer" "$SERVICE-backup.timer" "$SERVICE-selfupdate.path" >/dev/null 2>&1 || true
     rm -f "$SYSTEMD_DIR/$SERVICE".service "$SYSTEMD_DIR/$SERVICE"-{update,backup}.{service,timer}
+    rm -f "$SYSTEMD_DIR/$SERVICE-selfupdate.service" "$SYSTEMD_DIR/$SERVICE-selfupdate.path"
     systemctl daemon-reload
   fi
   command -v docker >/dev/null 2>&1 && docker rm -f "$API_CONTAINER" >/dev/null 2>&1 || true
-  rm -rf "$INSTALL_DIR"
+  rm -rf "$INSTALL_DIR" "$SELF_UPDATE_LIB" "$SELF_UPDATE_STATE"
   [[ $EUID -eq 0 ]] && userdel "$BOT_USER" 2>/dev/null || true
   if [[ $keepb == 1 ]]; then ok "Бэкапы сохранены в $BACKUP_DIR"
   else rm -rf "$BACKUP_DIR"; rm -f "$BACKUP_CONF"; fi
@@ -947,6 +1077,7 @@ dispatch() {
   case "$1" in
     install) do_install ;;
     update) do_update ;;
+    self-update) do_self_update ;;
     config|reconfigure) do_config ;;
     status) do_status ;;
     logs) do_logs ;;

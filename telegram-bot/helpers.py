@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from urllib.parse import urlparse
 
 URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
@@ -235,23 +236,107 @@ def audio_opts(br: int) -> dict:
     }
 
 
+def cookies_problem(data: bytes | str | Path, strict: bool = True) -> str | None:
+    """Вернуть причину, если данные не являются непустым файлом cookies Netscape."""
+    try:
+        if isinstance(data, Path):
+            data = data.read_bytes()
+        text = data.decode("utf-8") if isinstance(data, bytes) else data
+    except UnicodeDecodeError:
+        return "файл не в кодировке UTF-8"
+    except OSError:
+        return "не удалось прочитать файл"
+    if not text.strip():
+        return "файл пустой"
+    if "\x00" in text:
+        return "файл содержит двоичные данные"
+    lines = text.replace("\r\n", "\n").split("\n")
+    if not re.fullmatch(r"#(?: Netscape)? HTTP Cookie File\s*", lines[0].rstrip("\r")) \
+            or not re.match(r"#(?: Netscape)? HTTP Cookie File", lines[0]):
+        return "нет заголовка # Netscape HTTP Cookie File"
+    count = 0
+    for num, line in enumerate(lines[1:], 2):
+        if line.startswith("#HttpOnly_"):
+            line = line[len("#HttpOnly_"):]
+        if line.startswith("#") or not line.strip():
+            continue
+        problem = None
+        fields = line.split("\t")
+        if len(fields) != 7:
+            problem = f"строка {num}: нужно 7 полей, разделённых табуляцией"
+        else:
+            domain, subdomains, path, secure, expires, name, value = fields
+            if (subdomains not in ("TRUE", "FALSE") or secure not in ("TRUE", "FALSE")
+                    or (subdomains == "TRUE") != domain.startswith(".")):
+                return f"строка {num}: неверные поля домена или флагов"
+            if not domain or not path.startswith("/") or (
+                    expires and not re.fullmatch(r"[0-9]+(?:\.[0-9]+)?", expires)):
+                problem = f"строка {num}: неверный домен, путь или срок действия"
+            elif not line.startswith("$"):
+                count += 1
+        if problem and strict:
+            return problem
+    if not count:
+        return "в файле нет ни одной корректной записи cookies"
+    return None
+
+
+def error_excerpt(err: str, limit: int = 300) -> str:
+    text = re.sub(r"\x1b\[[0-9;]*m", "", str(err or ""))
+    # yt-dlp может включить в ошибку содержимое строки cookies — не показываем его
+    text = re.sub(r"(invalid Netscape format cookies file\s+(?:'[^']*'|\"[^\"]*\"))\s*:.*",
+                  r"\1", text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"skipping cookie file entry due to.*", "skipping cookie file entry",
+                  text, flags=re.IGNORECASE | re.DOTALL)
+    text = re.sub(r"\b\d{6,}:[A-Za-z0-9_-]{25,}\b", "[token]", text)
+    text = re.sub(r"(https?://)[^/\s:@]+:[^/\s@]+@", r"\1***@", text)
+    text = " ".join(text.split())
+    if not text:
+        return "нет подробностей"
+    return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
+
+
 def human_error(err: str) -> str:
-    e = err.lower()
-    if "drm" in e:
-        return "🔒 Видео защищено DRM — скачать его нельзя."
-    if "private" in e or "login" in e or "sign in" in e or "cookies" in e:
-        return "🔐 Контент приватный или требует входа. Администратор может указать COOKIES_FILE."
-    if "unsupported url" in e:
-        return "🤷 Этот сайт не поддерживается."
-    if "too big" in e or "too large" in e or "file is too big" in e or "request entity too large" in e:
-        return "📦 Файл слишком большой для отправки в Telegram."
-    if "geo" in e or "not available in your country" in e:
-        return "🌍 Контент недоступен в регионе сервера."
-    if "unavailable" in e or "404" in e or "removed" in e:
-        return "❌ Видео недоступно или удалено."
-    if "conversion failed" in e or "postprocessing" in e:
-        return "⚠️ Ошибка слияния видео и аудио. Попробуйте другое качество или повторите позже."
-    return "⚠️ Не удалось обработать ссылку: " + err[:300]
+    raw = re.sub(r"\x1b\[[0-9;]*m", "", str(err or ""))
+    e = raw.lower().replace("’", "'").replace("‘", "'")
+    # Убираем стандартные советы yt-dlp про cookies и ссылки: они не описывают причину
+    c = re.sub(r"use --cookies(?:-from-browser)?.*", " ", e, flags=re.DOTALL)
+    c = re.sub(r"https?://\S+", " ", c)
+
+    if (re.search(r"netscape (?:format|formatted)|failed to load cookies|"
+                  r"(?:invalid|empty|corrupt(?:ed)?|bad|damaged) cookies? file|"
+                  r"cookies? file.*(?:is empty|corrupt)|"
+                  r"(?:could not|couldn't|failed to|unable to) (?:load|read|open).*cookies", e)
+            or ("cookies" in e and re.search(r"codec can't decode|permission denied", e))):
+        msg = ("🍪 Файл cookies повреждён или пустой. Администратор должен заново загрузить "
+               "или удалить его через 🍪 Cookies.")
+    elif re.search(r"not a bot|bot detection|detected as a bot|anti[- ]?bot|"
+                   r"verify (?:that )?you are (?:a )?human|confirm you are human", e):
+        site = "YouTube" if "youtube" in e or "youtu.be" in e or "not a bot" in e else "Сайт"
+        msg = (f"🤖 {site} требует подтвердить, что запрос отправлен не ботом. "
+               "Нужны cookies: администратор может загрузить их через 🍪 Cookies.")
+    elif "drm" in c:
+        msg = "🔒 Видео защищено DRM — скачать его нельзя."
+    elif re.search(r"\bprivate\b|\b(?:log[ -]?in|logged[- ]in|logging in|sign[ -]?in|signin)\b|"
+                   r"authentication (?:is )?required|requires authentication|"
+                   r"(?:requires?|need|requires valid) cookies|cookies (?:are )?required|"
+                   r"cookies are no longer valid|members[- ]only|join this channel|"
+                   r"registered users", c):
+        msg = "🔐 Контент приватный или требует входа. Администратор может указать COOKIES_FILE."
+    elif "unsupported url" in c:
+        msg = "🤷 Этот сайт не поддерживается."
+    elif "too big" in c or "too large" in c or "request entity too large" in c:
+        msg = "📦 Файл слишком большой для отправки в Telegram."
+    elif re.search(r"\bgeo(?:[- ]?(?:block|restrict|location)\w*)?\b|\bgeorestricted\b", c) \
+            or "not available in your country" in c:
+        msg = "🌍 Контент недоступен в регионе сервера."
+    elif "unavailable" in c or "404" in c or "removed" in c:
+        msg = "❌ Видео недоступно или удалено."
+    elif "conversion failed" in c or "postprocessing" in c:
+        msg = "⚠️ Ошибка слияния видео и аудио. Попробуйте другое качество или повторите позже."
+    else:
+        msg = "⚠️ Не удалось обработать ссылку."
+    return msg + "\n\nПодробности: " + error_excerpt(raw)
 
 
 def parse_allowed(raw: str | None) -> set[int]:

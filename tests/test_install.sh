@@ -4,7 +4,7 @@
 set -u
 HERE="$(cd "$(dirname "$0")/.." && pwd)"
 T="$(mktemp -d)"; trap 'rm -rf "$T"' EXIT
-export NO_ROOT_CHECK=1 INSTALL_DIR="$T/opt" CONF_DIR="$T/etc" BACKUP_DIR="$T/bak" SYSTEMD_DIR="$T/sd"
+export NO_ROOT_CHECK=1 INSTALL_DIR="$T/opt" CONF_DIR="$T/etc" BACKUP_DIR="$T/bak" SYSTEMD_DIR="$T/sd" SELF_UPDATE_LIB="$T/lib" SELF_UPDATE_STATE="$T/selfstate"
 fail=0; pass=0
 check() { if eval "$2"; then pass=$((pass+1)); echo "ok   - $1"; else fail=$((fail+1)); echo "FAIL - $1"; fi; }
 run() { bash "$HERE/install.sh" "$@" </dev/null; }
@@ -62,6 +62,55 @@ check "write_env: доп. ключи сохранены" 'grep -q MAX_CONCURRENT
 check "autobackup без systemd" 'run autobackup weekly --keep 3 | grep -q "crontab" && grep -q KEEP=3 "$CONF_DIR/backup.conf"'
 check "status" 'run status | grep -q "остановлен"'
 check "check" 'run check | grep -q "Бэкапов"'
+
+# обновление из Telegram: отдельные службы systemd (без настоящего systemd)
+mkdir -p "$T/src/telegram-bot"
+cp "$HERE/telegram-bot/bot.py" "$T/src/telegram-bot/bot.py"
+cp "$HERE/install.sh" "$T/src/install.sh"
+cat >"$T/mock.sh" <<'SH'
+MDL_SOURCED=1
+. "$HERE/install.sh"
+has_systemd() { return 0; }
+systemctl() { printf '%s\n' "$*" >>"$T/systemctl.log"; }
+BOT_USER=nonexistent-media-dl-test-user
+detect_os() { return 0; }
+fetch_sources() {
+  [[ "${FORCE_DOWNLOAD:-}" == 1 ]] || die "ожидалась загрузка из репозитория"
+  printf 'fetch\n' >>"$T/order"
+  [[ -n "$(ls "$BACKUP_DIR"/*.tar.gz 2>/dev/null)" ]] || die "нет бэкапа"
+  [[ "${FAIL_FETCH:-0}" == 0 ]] || die "ошибка загрузки"
+}
+setup_user_venv() { printf 'venv\n' >>"$T/order"; }
+svc_restart() { printf 'restart\n' >>"$T/order"; }
+SH
+export HERE T
+mock() { bash -c '. "$T/mock.sh"; "$@"' _ "$@"; }
+mock setup_self_update >"$T/setup.log" 2>&1
+check "self-update: path unit" 'grep -q "PathExists=$INSTALL_DIR/telegram-bot/data/update-bot.request" "$SYSTEMD_DIR/media-dl-bot-selfupdate.path"'
+check "self-update: отдельная служба root" 'grep -q "^User=root" "$SYSTEMD_DIR/media-dl-bot-selfupdate.service" && grep -q "$SELF_UPDATE_LIB/run-update" "$SYSTEMD_DIR/media-dl-bot-selfupdate.service"'
+check "self-update: включено" 'grep -q "enable --now media-dl-bot-selfupdate.path" "$T/systemctl.log"'
+check "self-update: копия установщика 700" '[[ $(stat -c %a "$SELF_UPDATE_LIB/install.sh") == 700 && $(stat -c %a "$SELF_UPDATE_LIB/run-update") == 700 ]]'
+check "self-update: обёртка вызывает установщик" 'bash -n "$SELF_UPDATE_LIB/run-update" && grep -q "self-update --yes" "$SELF_UPDATE_LIB/run-update"'
+touch "$INSTALL_DIR/telegram-bot/data/update-bot.request"
+mock do_self_update >"$T/success.log" 2>&1
+check "self-update: запрос удалён" '[[ ! -e "$INSTALL_DIR/telegram-bot/data/update-bot.request" ]]'
+check "self-update: загрузка, зависимости, перезапуск" '[[ $(tr "\n" , <"$T/order") == "fetch,venv,restart," ]]'
+check "self-update: успех записан" 'grep -q success "$SELF_UPDATE_STATE/status.json"'
+: >"$T/order"
+touch "$INSTALL_DIR/telegram-bot/data/update-bot.request"
+set +e
+FAIL_FETCH=1 mock do_self_update >/dev/null 2>&1
+# shellcheck disable=SC2034
+self_rc=$?
+check "self-update: ошибка" '[[ $self_rc != 0 ]]'
+check "self-update: ошибка записана без перезапуска" 'grep -q failed "$SELF_UPDATE_STATE/status.json" && ! grep -q restart "$T/order"'
+
+# проверка целостности загружаемого кода
+echo old >"$INSTALL_DIR/telegram-bot/bot.py"
+local_fetch() { MDL_SOURCED=1 FORCE_DOWNLOAD="" bash -c '. "$T/src/install.sh"; fetch_sources' >/dev/null 2>&1; }
+check "fetch: полный bot.py" 'local_fetch && cmp -s "$HERE/telegram-bot/bot.py" "$INSTALL_DIR/telegram-bot/bot.py"'
+echo '# truncated' >"$T/src/telegram-bot/bot.py"
+check "fetch: обрезанный bot.py отклонён" '! local_fetch && cmp -s "$HERE/telegram-bot/bot.py" "$INSTALL_DIR/telegram-bot/bot.py"'
 
 # удаление с сохранением бэкапов
 run uninstall --yes >/dev/null
