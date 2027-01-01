@@ -555,7 +555,7 @@ async def a_logs(m: Message):
 
 async def update_ytdlp() -> str:
     proc = await asyncio.create_subprocess_exec(
-        sys.executable, "-m", "pip", "install", "-U", "--quiet", "yt-dlp",
+        sys.executable, "-m", "pip", "install", "-U", "--quiet", "yt-dlp[default]",
         stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     out, _ = await proc.communicate()
     ver = subprocess.run([sys.executable, "-m", "yt_dlp", "--version"],
@@ -869,9 +869,19 @@ async def update_bot_confirm(c: CallbackQuery, bot: Bot):
 
 
 # ------------------------------------------------------------------ downloading
+def find_deno() -> str | None:
+    for candidate in ("/usr/local/bin/deno", shutil.which("deno"), "/usr/bin/deno"):
+        if candidate and os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return os.path.abspath(candidate)
+    return None
+
+
 def ydl_base() -> dict:
     o = {"quiet": True, "no_warnings": True, "noprogress": True, "socket_timeout": 30,
          "restrictfilenames": True}
+    deno = find_deno()
+    if deno:
+        o["js_runtimes"] = {"deno": {"path": deno}}
     p = Path(COOKIES_FILE)
     if os.path.lexists(p):
         problem = H.cookies_problem(p, strict=False)

@@ -14,6 +14,7 @@ BACKUP_DIR="${BACKUP_DIR:-/var/backups/media-dl-bot}"
 SYSTEMD_DIR="${SYSTEMD_DIR:-/etc/systemd/system}"
 SELF_UPDATE_LIB="${SELF_UPDATE_LIB:-/usr/local/lib/media-dl-bot}"
 SELF_UPDATE_STATE="${SELF_UPDATE_STATE:-/var/lib/media-dl-bot-update}"
+DENO_BIN="${DENO_BIN:-/usr/local/bin/deno}"
 API_CONTAINER="telegram-bot-api"
 API_PORT="${API_PORT:-8081}"
 GH_TOKEN_FILE="$CONF_DIR/github_token"
@@ -62,7 +63,7 @@ ${W}media-dl-bot: установщик и управление${N}
   status                  статус службы
   logs [-f]               логи (последние 100 / в реальном времени)
   restart | stop | start  управление службой
-  ytdlp                   обновить yt-dlp
+  ytdlp                   обновить yt-dlp и Deno
   backup [--send]         создать бэкап (--send — отправить админам в Telegram)
   restore [N|ПУТЬ]        восстановить из бэкапа (номер из списка или путь к архиву)
   backups                 список бэкапов
@@ -433,7 +434,7 @@ setup_user_venv() {
   fi
   [[ -x "$INSTALL_DIR/venv/bin/python" ]] || python3 -m venv "$INSTALL_DIR/venv"
   "$INSTALL_DIR/venv/bin/pip" install -q --upgrade pip
-  "$INSTALL_DIR/venv/bin/pip" install -q -U -r "$INSTALL_DIR/telegram-bot/requirements.txt"
+  "$INSTALL_DIR/venv/bin/pip" install -q -U -r "$INSTALL_DIR/telegram-bot/requirements.txt" "yt-dlp[default]"
   mkdir -p "$INSTALL_DIR/telegram-bot/data"
   chown -R "$BOT_USER:" "$INSTALL_DIR"
   ok "Python-зависимости установлены (yt-dlp $("$INSTALL_DIR/venv/bin/python" -m yt_dlp --version))"
@@ -481,6 +482,151 @@ setup_local_api() {
   ok "Контейнер $API_CONTAINER запущен на 127.0.0.1:${API_PORT}"
 }
 
+# ================= Deno =================
+deno_version() {
+  local out name="" ver="" rest=""
+  [[ -f "$1" && -x "$1" ]] || return 1
+  out="$(timeout 10 "$1" --version 2>/dev/null </dev/null)" || return 1
+  read -r name ver rest <<<"$out" || true
+  [[ "$name" == deno && "$ver" =~ ^[0-9]+\.[0-9]+\.[0-9]+ ]] || return 1
+  printf '%s' "$ver"
+}
+
+deno_version_ge() { # A >= B
+  python3 - "$1" "$2" <<'PY'
+import re, sys
+def v(x):
+    return tuple(int(n) for n in re.findall(r"\d+", x.split("-")[0].split("+")[0])[:3])
+sys.exit(0 if v(sys.argv[1]) >= v(sys.argv[2]) else 1)
+PY
+}
+
+find_deno() {
+  if [[ -f "$DENO_BIN" && -x "$DENO_BIN" ]]; then
+    printf '%s' "$DENO_BIN"
+  else
+    command -v deno
+  fi
+}
+
+# Подпроцесс с отдельной очисткой временных файлов.
+install_deno() (
+  trap - ERR
+  set +e
+  tmp="" stage=""
+  cleanup_deno() {
+    [[ -z "$tmp" ]] || rm -rf -- "$tmp"
+    [[ -z "$stage" ]] || rm -f -- "$stage"
+  }
+  trap cleanup_deno EXIT
+  trap 'exit 1' INT TERM
+
+  case "$(uname -m)" in
+    x86_64|amd64) arch=x86_64 ;;
+    aarch64|arm64) arch=aarch64 ;;
+    *) warn "Deno: архитектура $(uname -m) не поддерживается"; exit 1 ;;
+  esac
+  asset="deno-${arch}-unknown-linux-gnu.zip"
+  current="$(deno_version "$DENO_BIN" || true)"
+
+  # Без токена GitHub: устаревший сохранённый токен не должен мешать скачиванию.
+  redirect="$(curl -fsS --connect-timeout 15 --max-time 20 -o /dev/null -w '%{redirect_url}' \
+      https://github.com/denoland/deno/releases/latest 2>/dev/null || true)"
+  tag="${redirect##*/}"
+  if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    tag="$(curl -fsS --connect-timeout 15 --max-time 20 \
+        https://api.github.com/repos/denoland/deno/releases/latest 2>/dev/null \
+        | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])' 2>/dev/null || true)"
+  fi
+  if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    warn "Не удалось узнать последнюю версию Deno на GitHub"
+    [[ -z "$current" ]] || warn "Оставлена установленная версия Deno $current"
+    exit 1
+  fi
+  if [[ -n "$current" ]] && deno_version_ge "$current" "${tag#v}" && deno_version_ge "$current" 2.3.0; then
+    chmod a+rx "$DENO_BIN" || exit 1
+    ok "Deno $current ($DENO_BIN)"
+    exit 0
+  fi
+
+  if ! command -v unzip >/dev/null 2>&1; then
+    info "Устанавливаю unzip"
+    pkg="${PKG:-}"
+    if [[ -z "$pkg" ]]; then
+      if command -v apt-get >/dev/null 2>&1; then pkg=apt
+      elif command -v dnf >/dev/null 2>&1; then pkg=dnf
+      fi
+    fi
+    case "$pkg" in
+      apt)
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip </dev/null >/dev/null 2>&1 \
+            || { DEBIAN_FRONTEND=noninteractive apt-get update -qq </dev/null >/dev/null 2>&1 \
+            && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq unzip </dev/null >/dev/null 2>&1; } \
+            || { warn "Не удалось установить unzip"; exit 1; } ;;
+      dnf)
+        dnf install -y -q unzip </dev/null >/dev/null 2>&1 \
+            || { warn "Не удалось установить unzip"; exit 1; } ;;
+      *) warn "Для установки Deno нужен unzip"; exit 1 ;;
+    esac
+  fi
+
+  info "Скачиваю Deno $tag ($arch)"
+  tmp="$(mktemp -d)" || exit 1
+  base="https://github.com/denoland/deno/releases/download/$tag"
+  curl -fsSL --retry 2 --connect-timeout 15 --max-time 300 -o "$tmp/$asset" "$base/$asset" \
+      || { warn "Не удалось скачать Deno"; exit 1; }
+  curl -fsSL --retry 2 --connect-timeout 15 --max-time 30 -o "$tmp/sha256sum" "$base/$asset.sha256sum" \
+      || { warn "Не удалось скачать контрольную сумму Deno"; exit 1; }
+  expected="$(grep -oE '[0-9a-fA-F]{64}' "$tmp/sha256sum" | sed -n '1p' | tr 'A-F' 'a-f')"
+  actual="$(sha256sum "$tmp/$asset" | cut -d ' ' -f 1)"
+  if [[ -z "$expected" || "$expected" != "$actual" ]]; then
+    warn "Контрольная сумма Deno не совпадает"
+    exit 1
+  fi
+  unzip -qo "$tmp/$asset" deno -d "$tmp/extracted" \
+      || { warn "Не удалось распаковать Deno"; exit 1; }
+
+  bindir="$(dirname "$DENO_BIN")"
+  mkdir -p "$bindir" || exit 1
+  stage="$(mktemp "$bindir/.deno.XXXXXX")" || exit 1
+  install -m 755 "$tmp/extracted/deno" "$stage" || exit 1
+  if [[ $EUID -eq 0 ]]; then chown root:root "$stage" || exit 1; fi
+  installed="$(deno_version "$stage" || true)"
+  if [[ -z "$installed" ]] || ! deno_version_ge "$installed" 2.3.0; then
+    warn "Скачанный Deno не запускается или слишком старый"
+    exit 1
+  fi
+  mv -fT "$stage" "$DENO_BIN" || exit 1
+  stage=""
+  ok "Deno $installed установлен в $DENO_BIN"
+  exit 0
+)
+
+ensure_deno() {
+  step "Deno (JavaScript для YouTube)"
+  if ! install_deno; then
+    warn "Не удалось установить или обновить Deno. Продолжаю без остановки."
+  fi
+  return 0
+}
+
+ensure_service_path() {
+  local unit service_path
+  service_path="$INSTALL_DIR/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+  has_systemd || return 0
+  for unit in "$SYSTEMD_DIR/$SERVICE.service" "$SYSTEMD_DIR/$SERVICE-update.service"; do
+    [[ -f "$unit" ]] || continue
+    mkdir -p "$unit.d"
+    printf '[Service]\nEnvironment="PATH=%s"\n' "$service_path" >"$unit.d/10-media-dl-path.conf"
+  done
+  unit="$SYSTEMD_DIR/$SERVICE-update.service"
+  if [[ -f "$unit" ]] && grep -Fq -- ' -U yt-dlp' "$unit" && ! grep -Fq 'yt-dlp[default]' "$unit"; then
+    sed -i 's| -U yt-dlp$| -U "yt-dlp[default]"|' "$unit"
+  fi
+  systemctl daemon-reload
+  return 0
+}
+
 # ================= Служба =================
 PIDFILE() { printf '%s' "$INSTALL_DIR/telegram-bot/data/bot.pid"; }
 svc_active() {
@@ -497,7 +643,7 @@ svc_start() {
       chown "$BOT_USER:" /tmp/media-dl-bot
       cmd=(runuser -u "$BOT_USER" -- "${cmd[@]}")
     fi
-    (cd "$INSTALL_DIR/telegram-bot" && PYTHONUNBUFFERED=1 nohup "${cmd[@]}" >>data/console.log 2>&1 & echo $! >"$(PIDFILE)")
+    (cd "$INSTALL_DIR/telegram-bot" && PATH="$INSTALL_DIR/venv/bin:$(dirname "$DENO_BIN"):/usr/local/bin:${PATH:-/usr/bin:/bin}" PYTHONUNBUFFERED=1 nohup "${cmd[@]}" >>data/console.log 2>&1 & echo $! >"$(PIDFILE)")
   fi
 }
 svc_stop() {
@@ -535,6 +681,7 @@ ExecStart=$INSTALL_DIR/venv/bin/python $INSTALL_DIR/telegram-bot/bot.py
 Restart=always
 RestartSec=3
 Environment=PYTHONUNBUFFERED=1
+Environment="PATH=$INSTALL_DIR/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 NoNewPrivileges=true
 
 [Install]
@@ -547,7 +694,8 @@ Description=Update yt-dlp for $SERVICE
 [Service]
 Type=oneshot
 User=$BOT_USER
-ExecStart=$INSTALL_DIR/venv/bin/pip install -q -U yt-dlp
+ExecStart=$INSTALL_DIR/venv/bin/pip install -q -U "yt-dlp[default]"
+Environment="PATH=$INSTALL_DIR/venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 ExecStartPost=+/bin/systemctl try-restart $SERVICE
 UNIT
   cat >"$SYSTEMD_DIR/$SERVICE-update.timer" <<UNIT
@@ -891,6 +1039,7 @@ do_install() {
   install_packages
   fetch_sources
   setup_user_venv
+  ensure_deno
   write_env
   setup_local_api
   setup_service
@@ -902,6 +1051,8 @@ do_update() {
   check_root; need_installed; detect_os
   step "Бэкап перед обновлением"; backup_create
   fetch_sources; setup_user_venv
+  ensure_deno
+  ensure_service_path
   setup_self_update
   svc_restart && ok "Бот обновлён и перезапущен ($(local_version))"
 }
@@ -966,7 +1117,9 @@ do_toggle() {
 
 do_ytdlp() {
   check_root; need_installed
-  "$INSTALL_DIR/venv/bin/pip" install -q -U yt-dlp
+  ensure_deno
+  ensure_service_path
+  "$INSTALL_DIR/venv/bin/pip" install -q -U "yt-dlp[default]"
   as_owner "$INSTALL_DIR/venv"
   ok "yt-dlp $("$INSTALL_DIR/venv/bin/python" -m yt_dlp --version)"
   svc_active && svc_restart && ok "Бот перезапущен"
@@ -985,6 +1138,21 @@ do_check() {
   printf '  %-18s %s\n' "python3:" "$(python3 --version 2>&1 | awk '{print $2}')"
   m="$("$INSTALL_DIR/venv/bin/python" -m yt_dlp --version 2>/dev/null || true)"
   printf '  %-18s %s\n' "yt-dlp:" "${m:-нет}"
+  t="$(find_deno || true)"
+  m=""
+  [[ -z "$t" ]] || m="$(deno_version "$t" || true)"
+  if [[ -z "$m" ]]; then
+    printf '  %-18s %s\n' "deno:" "${Y}нет${N}"
+  elif ! deno_version_ge "$m" 2.3.0; then
+    printf '  %-18s %s\n' "deno:" "${Y}$m ($t), устарел; нужна версия 2.3.0 или новее${N}"
+  else
+    printf '  %-18s %s\n' "deno:" "$m ($t)"
+  fi
+  t=""
+  if [[ -x "$INSTALL_DIR/venv/bin/python" ]]; then
+    t="$("$INSTALL_DIR/venv/bin/python" -c 'from importlib.metadata import version; print(version("yt-dlp-ejs"))' 2>/dev/null || true)"
+  fi
+  printf '  %-18s %s\n' "yt-dlp-ejs:" "${t:-нет}"
   printf '  %-18s %s\n' "Служба:" "$(svc_state)$(has_systemd || echo ' (без systemd)')"
   if has_systemd && is_installed; then
     m="$(systemctl show -p NRestarts --value "$SERVICE" 2>/dev/null || true)"
@@ -1025,6 +1193,8 @@ do_uninstall() {
     systemctl disable --now "$SERVICE" "$SERVICE-update.timer" "$SERVICE-backup.timer" "$SERVICE-selfupdate.path" >/dev/null 2>&1 || true
     rm -f "$SYSTEMD_DIR/$SERVICE".service "$SYSTEMD_DIR/$SERVICE"-{update,backup}.{service,timer}
     rm -f "$SYSTEMD_DIR/$SERVICE-selfupdate.service" "$SYSTEMD_DIR/$SERVICE-selfupdate.path"
+    rm -f "$SYSTEMD_DIR/$SERVICE.service.d/10-media-dl-path.conf" "$SYSTEMD_DIR/$SERVICE-update.service.d/10-media-dl-path.conf"
+    rmdir "$SYSTEMD_DIR/$SERVICE.service.d" "$SYSTEMD_DIR/$SERVICE-update.service.d" 2>/dev/null || true
     systemctl daemon-reload
   fi
   command -v docker >/dev/null 2>&1 && docker rm -f "$API_CONTAINER" >/dev/null 2>&1 || true
@@ -1050,7 +1220,7 @@ header() {
 }
 MENU_ITEMS=(
   "Выход" "Установить" "Обновить бота" "Изменить настройки" "Статус" "Логи" "Перезапустить"
-  "Остановить/Запустить" "Обновить yt-dlp" "Создать бэкап" "Восстановить из бэкапа"
+  "Остановить/Запустить" "Обновить yt-dlp и Deno" "Создать бэкап" "Восстановить из бэкапа"
   "Автобэкап по расписанию" "Токен GitHub" "Проверка системы" "Удалить"
 )
 MENU_ACTIONS=(exit install update config status logs restart toggle ytdlp backup restore autobackup github-token check uninstall)

@@ -80,6 +80,7 @@ fetch_sources() {
   [[ -n "$(ls "$BACKUP_DIR"/*.tar.gz 2>/dev/null)" ]] || die "нет бэкапа"
   [[ "${FAIL_FETCH:-0}" == 0 ]] || die "ошибка загрузки"
 }
+ensure_deno() { return 0; }
 setup_user_venv() { printf 'venv\n' >>"$T/order"; }
 svc_restart() { printf 'restart\n' >>"$T/order"; }
 SH
@@ -111,6 +112,132 @@ local_fetch() { MDL_SOURCED=1 FORCE_DOWNLOAD="" bash -c '. "$T/src/install.sh"; 
 check "fetch: полный bot.py" 'local_fetch && cmp -s "$HERE/telegram-bot/bot.py" "$INSTALL_DIR/telegram-bot/bot.py"'
 echo '# truncated' >"$T/src/telegram-bot/bot.py"
 check "fetch: обрезанный bot.py отклонён" '! local_fetch && cmp -s "$HERE/telegram-bot/bot.py" "$INSTALL_DIR/telegram-bot/bot.py"'
+
+# Deno и обновление зависимостей: без сети и без изменения системного каталога
+mkdir -p "$T/deno-tests"
+cat >"$T/deno-test.sh" <<'SH'
+. "$T/mock.sh"
+DENO_BIN="$T/denobin/deno"
+mkdir -p "$T/denobin" "$SYSTEMD_DIR"
+PKG=dnf
+TEST_ARCH=x86_64
+FAIL_DENO_TEST=0 BAD_SUM=0
+
+fake_deno() {
+  printf '#!/bin/sh\necho "deno %s (stable, release)"\n' "$2" >"$1"
+  chmod 755 "$1"
+}
+python3 - <<'PY'
+import os, zipfile
+with zipfile.ZipFile(os.environ["T"]+"/deno.zip","w") as z:
+ z.writestr("deno", "#!/bin/sh\necho 'deno 2.9.10 (stable, release)'\n")
+PY
+
+uname() { if [[ $# -gt 0 && $1 == -m ]]; then echo "$TEST_ARCH"; else command uname "$@"; fi; }
+curl() {
+ local out="" url="" a
+ while [[ $# -gt 0 ]]; do
+   a="$1"; shift
+   case "$a" in
+     -o) out="$1"; shift ;;
+     http*) url="$a" ;;
+   esac
+ done
+ printf '%s\n' "$url" >>"$T/deno-urls"
+ [[ "$FAIL_DENO_TEST" != 1 ]] || return 22
+ case "$url" in
+   https://github.com/denoland/deno/releases/latest)
+     printf '%s' 'https://github.com/denoland/deno/releases/tag/v2.9.10' ;;
+   *.sha256sum)
+     if [[ "$BAD_SUM" == 1 ]]; then
+       printf '%064d\n' 0 >"$out"
+     else
+       sha256sum "$T/deno.zip" >"$out"
+     fi ;;
+   *.zip) cp "$T/deno.zip" "$out" ;;
+   *) return 22 ;;
+ esac
+}
+
+run_case() {
+ case "$1" in
+ missing)
+   rm -f "$DENO_BIN"
+   ensure_deno
+   [[ "$(deno_version "$DENO_BIN")" == 2.9.10 && "$(stat -c %a "$DENO_BIN")" == 755 ]] &&
+   grep -q 'deno-x86_64-unknown-linux-gnu.zip' "$T/deno-urls" ;;
+ current)
+   fake_deno "$DENO_BIN" 2.9.10
+   : >"$T/deno-urls"
+   ensure_deno
+   [[ $(wc -l <"$T/deno-urls") == 1 ]] ;;
+ old)
+   fake_deno "$DENO_BIN" 2.1.0
+   ensure_deno
+   [[ "$(deno_version "$DENO_BIN")" == 2.9.10 ]] ;;
+ arm)
+   rm -f "$DENO_BIN"
+   TEST_ARCH=aarch64
+   ensure_deno
+   grep -q 'deno-aarch64-unknown-linux-gnu.zip' "$T/deno-urls" && [[ -x "$DENO_BIN" ]] ;;
+ badsum)
+   fake_deno "$DENO_BIN" 2.1.0
+   BAD_SUM=1
+   ensure_deno
+   [[ "$(deno_version "$DENO_BIN")" == 2.1.0 ]] ;;
+ unsupported)
+   rm -f "$DENO_BIN"
+   TEST_ARCH=mips
+   ensure_deno
+   [[ ! -e "$DENO_BIN" ]] ;;
+ network)
+   rm -f "$DENO_BIN"
+   FAIL_DENO_TEST=1
+   printf '[Service]\nUser=mediadl\n' >"$SYSTEMD_DIR/$SERVICE.service"
+   printf '[Service]\nExecStart=/opt/x/pip install -q -U yt-dlp\n' >"$SYSTEMD_DIR/$SERVICE-update.service"
+   : >"$T/order"
+   FORCE_DOWNLOAD=1
+   do_update
+   grep -q restart "$T/order" &&
+   grep -q '/usr/local/bin' "$SYSTEMD_DIR/$SERVICE.service.d/10-media-dl-path.conf" &&
+   grep -Fq 'yt-dlp[default]' "$SYSTEMD_DIR/$SERVICE-update.service" ;;
+ ytdlp)
+   rm -f "$DENO_BIN"
+   mkdir -p "$INSTALL_DIR/venv/bin"
+   cat >"$INSTALL_DIR/venv/bin/pip" <<'PIP'
+#!/bin/sh
+printf '%s\n' "$*" >>"$T/pipargs"
+PIP
+   printf '#!/bin/sh\necho 2026.12.12\n' >"$INSTALL_DIR/venv/bin/python"
+   chmod +x "$INSTALL_DIR/venv/bin/pip" "$INSTALL_DIR/venv/bin/python"
+   trap 'rm -rf "$INSTALL_DIR/venv"' EXIT
+   svc_active() { return 1; }
+   do_ytdlp
+   [[ "$(deno_version "$DENO_BIN")" == 2.9.10 ]] && grep -Fq -- '-U yt-dlp[default]' "$T/pipargs" ;;
+ check)
+   fake_deno "$DENO_BIN" 2.9.10
+   BOT_TOKEN=
+   do_check >"$T/check-deno"
+   grep -Eq 'deno:.*2.9.10' "$T/check-deno" ;;
+ missingcheck)
+   find_deno() { return 1; }
+   BOT_TOKEN=
+   do_check >"$T/check-missing"
+   grep -Eq 'deno:.*нет' "$T/check-missing" && grep -q 'yt-dlp:' "$T/check-missing" ;;
+ esac
+}
+# Подгружаем настоящую функцию ensure_deno из установщика.
+eval "$(sed -n '/^ensure_deno() {/,/^}/p' "$HERE/install.sh")"
+run_case "$@"
+SH
+for c in missing current old arm badsum unsupported network ytdlp check missingcheck; do
+  if bash -c 'source "$T/deno-test.sh" "$1"' _ "$c" >"$T/deno-tests/$c.log" 2>&1; then
+    check "deno: $c" true
+  else
+    check "deno: $c" false
+    cat "$T/deno-tests/$c.log"
+  fi
+done
 
 # удаление с сохранением бэкапов
 run uninstall --yes >/dev/null
