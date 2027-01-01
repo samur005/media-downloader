@@ -385,8 +385,14 @@ fetch_sources() {
       url="https://codeload.github.com/$REPO/tar.gz/$ref"
     fi
     info "Скачиваю $REPO@${ref:0:12}"
-    curl -fsSL "${hdr[@]}" "$url" | tar -xz -C "$tmp" --strip-components=1 \
-      || die "Не удалось скачать репозиторий. Приватный репозиторий? Сохраните токен GitHub (пункт 12)."
+    if ! curl -fsSL "${hdr[@]}" "$url" | tar -xz -C "$tmp" --strip-components=1; then
+      if [[ -n "$GITHUB_TOKEN" ]] && curl -fsSL "https://codeload.github.com/$REPO/tar.gz/$ref" \
+           | tar -xz -C "$tmp" --strip-components=1; then
+        warn "Сохранённый токен GitHub не подошёл, скачал без токена (репозиторий публичный)."
+      else
+        die "Не удалось скачать репозиторий. Проверьте сеть."
+      fi
+    fi
     ver="${rc:-$BRANCH}"
   fi
   if ! python3 - "$tmp/telegram-bot/bot.py" <<'PY'
